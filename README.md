@@ -7,9 +7,11 @@ enemy's remaining health, and every player's ranking (yours highlighted).
 > **Unofficial fan tool.** Not affiliated with or endorsed by Clockwork Labs or
 > BitCraft. It only *reads* public game data through a community relay; it does
 > not touch the game client. Use at your own risk and check the game's rules.
+
+#OVERLAY 88 OPACITY
 <img width="331" height="311" alt="image" src="https://github.com/user-attachments/assets/d3b832c8-df4f-4774-ae68-2426f12e9868" />
 
-
+#INITIAL SETTINGS
 <img width="344" height="661" alt="image" src="https://github.com/user-attachments/assets/b7e2a607-e55e-46e4-8557-90ac5107bc64" />
 
 

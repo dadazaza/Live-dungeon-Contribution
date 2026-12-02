@@ -63,11 +63,16 @@ GitHub Actions (`.github/workflows/release.yml`).
 python bitcraft_discover.py schema                  # list tables related to contribution/loot
 python bitcraft_discover.py tiers --item "name"     # which monsters/tiers can drop an item
 python bitcraft_discover.py track --name YOURNAME   # live tracking in the terminal
+python bitcraft_discover.py track --player player_id
+debug mode
+python bitcraft_discover.py track --name YOURNAME --debug
 ```
 
 ## How it works
 <img width="322" height="523" alt="image" src="https://github.com/user-attachments/assets/f1b84257-1e1e-426a-ae2a-f70e2337d861" />
 <img width="320" height="294" alt="image" src="https://github.com/user-attachments/assets/79fc0c5b-b47f-415b-8351-7ec684599db9" />
+
+## How it works
 
 The tool connects to the community-run [BitCraft relay](https://relay.bitcraftsync.app/)
 (a read-only SpacetimeDB mirror) and subscribes to a handful of public tables:
@@ -87,5 +92,4 @@ maintainers for making this data available.
 
 ## License
 
-No license has been chosen yet. Add a `LICENSE` file (GitHub: *Add file → Create
-new file → name it LICENSE → Choose a license template*), then update this section.
+Standard MIT license

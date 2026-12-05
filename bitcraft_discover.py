@@ -30,6 +30,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -40,7 +41,7 @@ HOST = "relay.bitcraftsync.app"
 DEFAULT_REGION = 14  # Evara
 DEFAULT_KEYWORDS = [
     "contribution", "damage", "threat", "enemy", "loot",
-    "dungeon", "combat", "boss", "health", "attack",
+    "dungeon", "combat", "boss", "health", "attack", "buff",
 ]
 
 
@@ -521,7 +522,8 @@ def print_tiers(data: dict, enemy_filter=None, item_filter=None, max_items=8, ex
         print("Nothing matched your filters.")
 
 
-async def download_static(region: int, schema: dict, tables: dict, decode_row, log=print) -> dict:
+async def download_static(region: int, schema: dict, tables: dict, decode_row, log=print,
+                          extra=()) -> dict:
     """One snapshot of the static tables over a short-lived connection."""
     try:
         import websockets
@@ -532,7 +534,8 @@ async def download_static(region: int, schema: dict, tables: dict, decode_row, l
         sys.exit(f"Tables missing from schema: {missing}")
     url = (f"wss://{HOST}:{region_port(region)}/v1/database/"
            f"{region_db(region)}/subscribe?compression=None")
-    wanted = STATIC_TABLES + (["cargo_desc"] if "cargo_desc" in tables else [])
+    wanted = (STATIC_TABLES + (["cargo_desc"] if "cargo_desc" in tables else [])
+              + [t for t in extra if t and t in tables])
     data = {w: [] for w in wanted}
     log("Downloading static game data (one snapshot, then disconnecting)...")
     async with websockets.connect(url, subprotocols=["v1.json.spacetimedb"],
@@ -599,14 +602,487 @@ def find_stat_index(schema):
     return None, best_names
 
 
+# --------------------------------------------------------------------------
+# enemy effects: armor-reduction buffs and dangerous combat actions
+# --------------------------------------------------------------------------
+FX_DEFAULTS = {
+    # combat actions that trigger the RUN alert the moment they appear (ids or names)
+    "run_actions": [522138642, "Reckless Rage"],
+    # buffs that trigger it when they appear on the enemy (ids or names); empty by default
+    "run_buffs": [],
+    "run_seconds": 6,
+    # buffs / combat actions known to change armor, as a percentage (id or name -> percent)
+    "armor_hints": {"1996470085": -100, "Reckless Rage": -50},
+    # how long ATTACK NOW stays up after an armor-lowering combat action, if no buff timer is found
+    "action_armor_seconds": 8,
+    "alert_sound": True,
+    # names to show when the game's description tables don't give one (id -> name); add your own
+    "names": {"1996470085": "Defenseless", "522138642": "Reckless Rage"},
+}
+
+
+def load_fx_config():
+    """effects.json in the data folder. Created with the defaults on first run so you can edit it."""
+    cfg = dict(FX_DEFAULTS)
+    path = os.path.join(app_data_dir(), "effects.json")
+    try:
+        with open(path) as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        try:
+            with open(path, "w") as f:
+                json.dump(FX_DEFAULTS, f, indent=2)
+        except OSError:
+            pass
+    return cfg
+
+
+def _elements(types, ty):
+    """Product elements of an algebraic type (following a Ref), or None."""
+    if isinstance(ty, dict) and "Ref" in ty:
+        try:
+            ty = types[ty["Ref"]]
+        except (IndexError, TypeError):
+            return None
+    if isinstance(ty, dict) and "Product" in ty:
+        return ty["Product"].get("elements", [])
+    return None
+
+
+FX_ENTITY_COLS = ("entity_id", "owner_entity_id", "attacker_entity_id", "source_entity_id",
+                  "caster_entity_id", "enemy_entity_id")
+FX_KEYWORDS = ("buff", "combat", "attack", "action", "ability", "status", "effect", "threat", "stun",
+               "cast", "skill")
+
+
+def find_effect_tables(schema):
+    """Find the tables that describe enemy buffs and combat actions BY STRUCTURE, since
+    their names aren't documented. -> {"live_buffs", "live_action", "buff_desc",
+    "action_desc", "candidates"} (None where nothing matched)."""
+    types = schema.get("typespace", {}).get("types", [])
+    found = {"live_buffs": None, "live_action": None, "buff_desc": None, "action_desc": None,
+             "candidates": [], "buff_tables": []}
+    rank = {"buff_desc": 99, "action_desc": 99}   # lower is a better match
+
+    def consider(kind, name, score):
+        if score < rank[kind]:
+            rank[kind], found[kind] = score, name
+
+    for t in schema.get("tables", []):
+        name = t["name"]
+        low = name.lower()
+        if low.startswith("staged_") or table_access(t) == "Private":
+            continue
+        els = _elements(types, {"Ref": t.get("product_type_ref")})
+        if not els:
+            continue
+        cols = {_name(e.get("name")): e.get("algebraic_type") for e in els}
+        if "buff" in low:
+            found["buff_tables"].append(name)
+        has_id_name = "id" in cols and any(isinstance(v, dict) and "String" in v for v in cols.values())
+        if has_id_name:
+            if low == "buff_desc":
+                consider("buff_desc", name, 0)
+            elif low.endswith("buff_desc") or low.startswith("buff_desc"):
+                consider("buff_desc", name, 1)
+            elif "buff" in low and "desc" in low and "type" not in low:
+                consider("buff_desc", name, 2)
+            if low == "combat_action_desc":
+                consider("action_desc", name, 0)
+            elif low.startswith("combat_action_desc") or low.endswith("combat_action_desc"):
+                consider("action_desc", name, 1)
+            elif "combat_action" in low and "desc" in low:
+                consider("action_desc", name, 2)
+        if "desc" in low:
+            continue
+        ent = next((c for c in FX_ENTITY_COLS if c in cols), None)
+        if ent:
+            in_name = any(k in low for k in FX_KEYWORDS)
+            in_cols = any(k in (c or "").lower() for c in cols for k in FX_KEYWORDS)
+            if in_name or in_cols:
+                found["candidates"].append((name, ent, 0 if in_name else 1))
+        if "entity_id" in cols and not found["live_buffs"]:
+            for cname, aty in cols.items():  # one row per entity holding a list of buffs
+                inner = _elements(types, aty.get("Array")) if isinstance(aty, dict) else None
+                if inner and any(_name(e.get("name")) == "buff_id" for e in inner):
+                    names = [_name(e.get("name")) or "" for e in inner]
+                    found["live_buffs"] = {
+                        "table": name, "mode": "array", "col": cname,
+                        "start": next((n for n in names if "start" in n), None),
+                        "duration": next((n for n in names if "duration" in n), None)}
+                    break
+            if not found["live_buffs"] and "buff_id" in cols:  # or one row per buff
+                found["live_buffs"] = {
+                    "table": name, "mode": "rows", "col": None,
+                    "start": next((n for n in cols if n and "start" in n), None),
+                    "duration": next((n for n in cols if n and "duration" in n), None)}
+        act = next((c for c in cols if c and "combat_action" in c), None)
+        if act and ent and not found["live_action"] and "buff" not in low:
+            found["live_action"] = {"table": name, "entity": ent, "action": act}
+    found["candidates"].sort(key=lambda c: (c[2], c[0]))
+    found["candidates"] = [(n, e) for n, e, _ in found["candidates"]]
+    return found
+
+
+def _scalar(v):
+    """The number inside a value that may be wrapped as a one-field struct (timestamps)."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, dict) and len(v) == 1:
+        return _scalar(next(iter(v.values())))
+    if isinstance(v, list) and len(v) == 1:
+        return _scalar(v[0])
+    return None
+
+
+def _to_seconds(raw, is_duration=False):
+    """Timestamp/duration -> seconds. Wrapped values say their unit; bare numbers are
+    guessed from their size (timestamps) or taken as seconds (durations)."""
+    n = _scalar(raw)
+    if n is None:
+        return None
+    unit = next(iter(raw)).lower() if isinstance(raw, dict) and len(raw) == 1 else ""
+    if "micros" in unit:
+        return n / 1e6
+    if "millis" in unit:
+        return n / 1e3
+    if not is_duration:
+        if n > 1e14:
+            return n / 1e6
+        if n > 1e11:
+            return n / 1e3
+    return n
+
+
+_MOD = re.compile(r"(armor|strength)(?:\s+(?:by|of|to))?\W{0,12}?([+-]?\d+(?:\.\d+)?)\s*%"
+                  r"|([+-]?\d+(?:\.\d+)?)\s*%\s*(armor|strength)", re.I)
+
+
+def parse_modifiers(text):
+    """'Armor -100%' / 'reduces armor by 50%' / '-50% Armor, Strength 100%' -> {'armor': -50.0, ...}"""
+    found = {}
+    for m in _MOD.finditer(text or ""):
+        stat = (m.group(1) or m.group(4)).lower()
+        found.setdefault(stat, float(m.group(2) or m.group(3)))
+    for stat, val in list(found.items()):
+        if val > 0 and re.search(r"(reduc|decreas|lower|drop|minus)\w*\W+(?:\w+\W+){0,3}?" + stat,
+                                 text, re.I):
+            found[stat] = -val
+    return found
+
+
+def scan_stats(obj, stat_names, found=None):
+    """Structured fallback: find {stat type, value} pairs anywhere inside a decoded row.
+    Values like -1.0 / -0.5 are multipliers, so |v| <= 5 is shown as a percentage."""
+    found = {} if found is None else found
+    wanted = {n.lower() for n in (stat_names or ())} or {"armor", "strength"}
+    if isinstance(obj, dict):
+        stat = next((v for v in obj.values() if isinstance(v, str) and v.lower() in wanted), None)
+        if stat:
+            num = obj.get("value")
+            if not isinstance(num, (int, float)) or isinstance(num, bool):
+                num = next((v for k, v in obj.items() if isinstance(v, (int, float))
+                            and not isinstance(v, bool) and k != "id"), None)
+            if num is not None:
+                found.setdefault(stat.lower(), num * 100 if abs(num) <= 5 else num)
+        for v in obj.values():
+            scan_stats(v, stat_names, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            scan_stats(v, stat_names, found)
+    return found
+
+
+def _fx_match(entries, ident, name):
+    """Is this id/name on a user list (ids or name fragments)?"""
+    for e in entries or ():
+        if str(e).lstrip("-").isdigit():
+            if ident is not None and int(e) == ident:
+                return True
+        elif name and str(e).lower() in name.lower():
+            return True
+    return False
+
+
+class Effects:
+    """Follows enemy buffs and combat actions: armor-reduction windows (ATTACK NOW) and
+    dangerous attacks (RUN). Pure data handling, so it can be tested offline."""
+
+    def __init__(self, found, tables, decode_row, cfg, out=print, probe=False, stat_names=()):
+        self.found, self.tables, self.decode_row = found, tables, decode_row
+        self.cfg, self.out, self.probe, self.stat_names = cfg, out, probe, stat_names
+        self.buff_static = {}   # buff id -> {name, text, armor, strength}
+        self.action_name = {}   # combat action id -> name
+        self.active = {}        # enemy id -> {buff id: {"expires_at", "first_seen"}}
+        self.run = {}           # enemy id -> {"name", "id", "event", "expires_at"}
+        self.action_armor = {}  # enemy id -> {"pct", "name", "expires_at"}
+        self._seen = set()
+        self._events = 0
+        self.n_buff_rows = 0     # buff entries / rows received for enemies (diagnostics)
+        self.n_action_rows = 0   # combat-action rows received for enemies
+        self.capture_path = None # discovery mode appends every row it sees to this file
+
+    @staticmethod
+    def _row_name(r):
+        """The display name inside a decoded description row, whatever the column is called."""
+        for key in ("name", "display_name", "title", "label"):
+            if isinstance(r.get(key), str) and r[key].strip():
+                return r[key].strip()
+        skip = ("desc", "icon", "asset", "prefab", "address", "tag", "model")
+        for key, v in r.items():
+            if isinstance(v, str) and v.strip() and not any(w in key.lower() for w in skip):
+                return v.strip()
+        return None
+
+    def load_static(self, data):
+        for kind, table in (("buff", self.found["buff_desc"]), ("action", self.found["action_desc"])):
+            if not table:
+                if kind == "buff":
+                    self.out("[fx] no buff description table found, so buff names can't be looked up; "
+                             "tables with 'buff' in the name: "
+                             + (", ".join(self.found.get("buff_tables", [])) or "none"))
+                continue
+            rows = data.get(table, [])
+            readable = 0
+            for r in rows:
+                if not isinstance(r, dict) or "id" not in r:
+                    continue
+                readable += 1
+                name = self._row_name(r)
+                if kind == "buff":
+                    text = " ".join(v for v in r.values() if isinstance(v, str))
+                    mods = parse_modifiers(text) or scan_stats(r, self.stat_names)
+                    self.buff_static[r["id"]] = {"name": name or f"buff {r['id']}", "text": text,
+                                                 "armor": mods.get("armor"),
+                                                 "strength": mods.get("strength")}
+                else:
+                    self.action_name[r["id"]] = name or f"action {r['id']}"
+            self.out(f"[fx] {table}: {len(rows)} rows downloaded, {readable} readable"
+                     + (f"; first row: {json.dumps(rows[0])[:200]}" if rows and not readable else ""))
+
+    def _known_name(self, ident):
+        return (self.cfg.get("names") or {}).get(str(ident))
+
+    def clear(self):
+        for d in (self.active, self.run, self.action_armor):
+            d.clear()
+        self._seen.clear()
+
+    def queries(self, enemy_ids):
+        q = []
+        for en in enemy_ids:
+            lb, la = self.found["live_buffs"], self.found["live_action"]
+            if lb:
+                q.append(f"SELECT * FROM {lb['table']} WHERE entity_id = {en}")
+            if la:
+                q.append(f"SELECT * FROM {la['table']} WHERE {la['entity']} = {en}")
+            if self.probe:
+                have = {lb["table"] if lb else None, la["table"] if la else None}
+                q += [f"SELECT * FROM {t} WHERE {c} = {en}" for t, c in self.found["candidates"][:40]
+                      if t not in have]
+        return q
+
+    # -- what a buff means --------------------------------------------------------
+    def buff_info(self, bid):
+        info = dict(self.buff_static.get(bid) or {"name": self._known_name(bid) or f"buff {bid}",
+                                                 "text": "", "armor": None, "strength": None})
+        hints = self.cfg.get("armor_hints", {})
+        for key, pct in hints.items():
+            if _fx_match([key], bid, info["name"]):
+                info["armor"] = float(pct)
+                break
+        return info
+
+    # -- live rows ---------------------------------------------------------------------
+    def handle(self, tabs, now=None):
+        now = time.time() if now is None else now
+        lb, la = self.found["live_buffs"], self.found["live_action"]
+        if lb and lb["table"] in tabs:
+            self._on_buffs(lb, *tabs[lb["table"]], now)
+        if la and la["table"] in tabs:
+            self._on_actions(la, tabs[la["table"]][0], now)
+        if self.probe:
+            for table, _ in self.found["candidates"]:
+                if table in tabs and table in self.tables:
+                    for r in tabs[table][0]:
+                        d = self.decode_row(self.tables[table], r)
+                        self.out(f"[fx] {table}: {json.dumps(d)[:220]}")
+                        self._capture(table, d)
+
+    def _capture(self, table, row):
+        if not self.capture_path:
+            return
+        try:
+            with open(self.capture_path, "a") as f:
+                f.write(f"{time.strftime('%H:%M:%S')}  {table}  {json.dumps(row)}\n")
+        except OSError:
+            pass
+
+    def _expiry(self, entry, lb, now):
+        start = _to_seconds(entry.get(lb["start"])) if lb.get("start") else None
+        dur = _to_seconds(entry.get(lb["duration"]), True) if lb.get("duration") else None
+        if dur is None or dur <= 0 or dur > 6 * 3600:
+            return None, True                        # no timer (or a permanent aura)
+        if start is not None and abs(start - now) < 600:
+            return start + dur, True                 # server time agrees with this PC's clock
+        return now + dur, False                      # otherwise count from when we first saw it
+
+    def _on_buffs(self, lb, ins, dele, now):
+        rows = [self.decode_row(self.tables[lb["table"]], r) for r in ins]
+        gone = [self.decode_row(self.tables[lb["table"]], r) for r in dele]
+        self.n_buff_rows += sum(1 for d in rows if isinstance(d, dict))
+        seen_now = set()
+        for d in rows:
+            if not isinstance(d, dict) or "entity_id" not in d:
+                continue
+            en = d["entity_id"]
+            seen_now.add(en)
+            entries = d.get(lb["col"]) if lb["mode"] == "array" else [d]
+            fresh = {}
+            for e in entries or []:
+                if isinstance(e, dict) and isinstance(e.get("buff_id"), int):
+                    old = self.active.get(en, {}).get(e["buff_id"])
+                    exp, trusted = self._expiry(e, lb, now)
+                    if old and not trusted and old["expires_at"] is not None:
+                        exp = old["expires_at"]   # keep counting from the first sighting
+                    fresh[e["buff_id"]] = {"first_seen": old["first_seen"] if old else now,
+                                           "expires_at": exp}
+                    if not old:
+                        self._buff_appeared(en, e["buff_id"], now)
+            if lb["mode"] == "array":
+                self.active[en] = fresh
+            else:
+                self.active.setdefault(en, {}).update(fresh)
+        for d in gone:
+            if not isinstance(d, dict) or "entity_id" not in d:
+                continue
+            en = d["entity_id"]
+            if lb["mode"] == "array":
+                if en not in seen_now:
+                    self.active.pop(en, None)
+            elif isinstance(d.get("buff_id"), int):
+                self.active.get(en, {}).pop(d["buff_id"], None)
+
+    def _buff_appeared(self, en, bid, now):
+        info = self.buff_info(bid)
+        note = f"armor {info['armor']:+g}%" if info["armor"] is not None else "no armor info"
+        self.out(f"[fx] enemy buff: {info['name']} (id {bid}), {note}")
+        if bid not in self.buff_static and not self._known_name(bid) and ("buff", bid) not in self._seen:
+            self._seen.add(("buff", bid))
+            self.out(f"[fx] buff id {bid} is not in {self.found['buff_desc'] or 'any description table'}; "
+                     f"add it under \"names\" in effects.json to give it a name")
+        if _fx_match(self.cfg.get("run_buffs"), bid, info["name"]):
+            self._trigger_run(en, bid, info["name"], now)
+
+    def _on_actions(self, la, ins, now):
+        for r in ins:
+            d = self.decode_row(self.tables[la["table"]], r)
+            if not isinstance(d, dict) or la["entity"] not in d:
+                continue
+            en, aid = d[la["entity"]], d.get(la["action"])
+            if not isinstance(aid, int):
+                continue
+            self.n_action_rows += 1
+            name = self.action_name.get(aid) or self._known_name(aid) or f"action {aid}"
+            if (en, aid) not in self._seen:
+                self._seen.add((en, aid))
+                self.out(f"[fx] enemy combat action: {name} (id {aid})")
+            if _fx_match(self.cfg.get("run_actions"), aid, name):
+                self._trigger_run(en, aid, name, now)
+            for key, pct in self.cfg.get("armor_hints", {}).items():
+                if _fx_match([key], aid, name) and pct < 0:
+                    live = self.action_armor.get(en)
+                    if not (live and live["name"] == name and live["expires_at"] > now):
+                        self.action_armor[en] = {"pct": float(pct), "name": name,
+                                                 "expires_at": now + float(self.cfg["action_armor_seconds"])}
+                    break
+
+    def _trigger_run(self, en, ident, name, now):
+        live = self.run.get(en)
+        if live and live["id"] == ident and live["expires_at"] > now:
+            return  # same attack, still showing
+        self._events += 1
+        self.run[en] = {"name": name, "id": ident, "event": self._events,
+                        "expires_at": now + float(self.cfg.get("run_seconds", 6))}
+        self.out(f"[fx] RUN! {name}")
+
+    # -- what the window shows ------------------------------------------------------------
+    def snapshot(self, en, now=None):
+        now = time.time() if now is None else now
+        buffs, armor_pcts, armor_names, armor_exp = [], [], [], []
+        for bid, st in self.active.get(en, {}).items():
+            exp = st["expires_at"]
+            if exp is not None and exp < now - 1:
+                continue
+            info = self.buff_info(bid)
+            buffs.append({"id": bid, "name": info["name"], "armor": info["armor"],
+                          "strength": info["strength"], "expires_at": exp})
+            if info["armor"] is not None and info["armor"] < 0:
+                armor_pcts.append(info["armor"]); armor_names.append(info["name"]); armor_exp.append(exp)
+        act = self.action_armor.get(en)
+        if act and act["expires_at"] > now:
+            armor_pcts.append(act["pct"]); armor_names.append(act["name"]); armor_exp.append(act["expires_at"])
+        armor = None
+        if armor_pcts:
+            timed = [e for e in armor_exp if e is not None]
+            armor = {"pct": min(armor_pcts), "names": armor_names,
+                     "expires_at": max(timed) if timed else None}
+        run = self.run.get(en)
+        lb, la = self.found["live_buffs"], self.found["live_action"]
+        return {"buffs": buffs, "armor": armor,
+                "run": dict(run) if run and run["expires_at"] > now else None,
+                "status": {"buffs": lb["table"] if lb else None, "buff_rows": self.n_buff_rows,
+                           "actions": la["table"] if la else None, "action_rows": self.n_action_rows}}
+
+
+def build_fx_report(schema, found, effects, cfg, static=None):
+    """A text report of what the enemy-effects detection found, plus every table that might be the
+    right one, with its columns. Saved automatically so it can be sent when alerts don't work."""
+    lines = ["BitCraft Tracker - enemy effects report", "", "Detection (None = not found):"]
+    for key in ("live_buffs", "live_action", "buff_desc", "action_desc"):
+        lines.append(f"  {key}: {found.get(key)}")
+    lines.append(f"  tables with 'buff' in the name: {found.get('buff_tables')}")
+    lines += ["", "Tables that might be related (name or a column mentions "
+              + "/".join(FX_KEYWORDS) + "):"]
+    rows = []
+    for t in schema.get("tables", []):
+        name = t["name"]
+        if name.lower().startswith("staged_") or table_access(t) == "Private":
+            continue
+        cols = table_columns(schema, t)
+        hay = name.lower() + " " + " ".join(c.lower() for c, _ in cols)
+        if any(k in hay for k in FX_KEYWORDS):
+            rows.append((0 if any(k in name.lower() for k in FX_KEYWORDS) else 1, name, cols))
+    for _, name, cols in sorted(rows)[:90]:
+        lines.append(f"  {name}: " + ", ".join(f"{c}:{ty}" for c, ty in cols))
+    lines += ["", "Ids from effects.json and what the description tables call them:"]
+    ids = set()
+    for k in (list((cfg.get("names") or {})) + [str(x) for x in cfg.get("run_actions", [])]
+              + list(cfg.get("armor_hints", {}))):
+        if str(k).lstrip("-").isdigit():
+            ids.add(int(k))
+    for i in sorted(ids):
+        b = (effects.buff_static.get(i) or {}).get("name") if effects else None
+        a = effects.action_name.get(i) if effects else None
+        lines.append(f"  {i}: buff_desc -> {b!r}   combat_action_desc -> {a!r}")
+    for key in ("buff_desc", "action_desc"):
+        table = found.get(key)
+        sample = (static or {}).get(table, [])[:2] if table else []
+        lines += ["", f"First rows of {table or key + ' (not found)'}:"] + [f"  {json.dumps(r)[:300]}" for r in sample]
+    return "\n".join(lines) + "\n"
+
+
 class Tracker:
     """Pure message handler (no network) so it can be tested offline."""
 
     def __init__(self, sd, tables, decode_row, enemy_state_cols, player_id,
                  item_filter=None, out=print, use_health=True, use_rivals=True,
                  my_name=None, use_names=True, use_player_hp=True,
-                 use_stats=True, stat_max_idx=None):
+                 use_stats=True, stat_max_idx=None, effects=None):
         self.sd = sd
+        self.effects = effects     # enemy buff / combat action tracking (or None)
         self.tables = tables
         self.decode_row = decode_row
         self.es_cols = enemy_state_cols
@@ -731,6 +1207,8 @@ class Tracker:
                     q.append(f"SELECT * FROM health_state WHERE entity_id = {en}")
                 if self.use_rivals:
                     q.append(f"SELECT * FROM contribution_state WHERE enemy_entity_id = {en}")
+                if self.effects:
+                    q.extend(self.effects.queries([en]))
         self._hp_sent = []
         self._hp_offset = len(q)
         if self._hp_wanted():
@@ -757,7 +1235,7 @@ class Tracker:
         group at a time (player health, then names, then enemy health and rank)."""
         steps = {1: ("player health and stats", self.use_health and self.use_player_hp),
                  2: ("player names", self.use_names),
-                 3: ("enemy health and rank (monster identification only)",
+                 3: ("enemy health, rank and effects (monster identification only)",
                      self.use_health or self.use_rivals)}
         while self.drop_level < 3:
             self.drop_level += 1
@@ -796,6 +1274,8 @@ class Tracker:
             self._on_health(tabs["health_state"][0])
         if "character_stats_state" in tabs and self.use_stats:
             self._on_stats(tabs["character_stats_state"][0])
+        if self.effects and self.extras_ok:
+            self.effects.handle(tabs)
         changed = []
         if "enemy_state" in tabs:
             changed += self._on_enemy(tabs["enemy_state"][0])
@@ -1104,6 +1584,8 @@ class Tracker:
                 d.clear()
             self._hp_sent, self._stats_sent = [], []
             self._hp_reported = self._stats_reported = None
+            if self.effects:
+                self.effects.clear()
             self.need_resub = True  # shrinks the subscription back to just your contribution row
 
     def reset_live(self):
@@ -1120,6 +1602,8 @@ class Tracker:
         self._hp_reported = self._stats_reported = None
         self._subs_sent = self._replies_seen = 0
         self._names_gave_up.clear()
+        if self.effects:
+            self.effects.clear()
 
     def snapshot(self):
         """Plain-data view of the current state, safe to hand to a GUI thread."""
@@ -1147,6 +1631,7 @@ class Tracker:
             "hp": hp, "max_hp": mx or None,
             "board": rows, "my_rank": next((r["rank"] for r in rows if r["me"]), None),
             "players": len(rows),
+            "fx": self.effects.snapshot(en) if self.effects else None,
         }
         return snap
 
@@ -1237,7 +1722,12 @@ async def run_tracker(args, out=print, on_update=None, on_status=None):
     status("Looking up your player...")
     player_id, my_name = resolve_player(args, out)
     status("Downloading game data...")
-    sd = StaticData(await download_static(args.region, schema, tables, decode_row, out))
+    fx_found = find_effect_tables(schema)
+    fx_on = getattr(args, "fx", True) and not getattr(args, "no_fx", False)
+    static = await download_static(
+        args.region, schema, tables, decode_row, out,
+        extra=[fx_found["buff_desc"], fx_found["action_desc"]] if fx_on else [])
+    sd = StaticData(static)
     es_cols = [c for c, _ in table_columns(schema, tables["enemy_state"])]
     use_health = "health_state" in tables
     if use_health:
@@ -1278,8 +1768,39 @@ async def run_tracker(args, out=print, on_update=None, on_status=None):
                 out("stat types: " + ", ".join(stat_names[:24]))
     else:
         out("No character_stats_state table; max health will be estimated.")
+    effects = None
+    if fx_on:
+        probe = bool(getattr(args, "fx_probe", False))
+        fx_cfg = load_fx_config()
+        if fx_found["live_buffs"] or fx_found["live_action"] or probe:
+            effects = Effects(fx_found, tables, decode_row, fx_cfg, out=out,
+                              probe=probe, stat_names=stat_names)
+            effects.load_static(static)
+            if probe:
+                effects.capture_path = os.path.join(app_data_dir(), "fx_capture.txt")
+                out(f"[fx] discovery mode also saves every row to {effects.capture_path}")
+            lb, la = fx_found["live_buffs"], fx_found["live_action"]
+            out("[fx] live buffs: " + (f"{lb['table']} ({lb['mode']})" if lb else "not found")
+                + " | live combat actions: " + (f"{la['table']}.{la['action']}" if la else "not found")
+                + f" | buff_desc: {fx_found['buff_desc'] or 'not found'}"
+                + f" | combat_action_desc: {fx_found['action_desc'] or 'not found'}")
+            if probe:
+                out(f"[fx] discovery mode: watching {min(25, len(fx_found['candidates']))} "
+                    "candidate tables for each enemy; every row will be logged")
+        else:
+            out("[fx] no live enemy buff or combat-action table recognised, so enemy alerts are "
+                "off. Send me fx_report.txt from the data folder (Setup > Open data folder); "
+                "discovery mode (--fx-probe / 'Log all enemy effects') also saves fx_capture.txt.")
+    if fx_on:
+        try:
+            report = os.path.join(app_data_dir(), "fx_report.txt")
+            with open(report, "w") as f:
+                f.write(build_fx_report(schema, fx_found, effects, fx_cfg, static))
+            out(f"[fx] report saved: {report}")
+        except OSError:
+            pass
     tracker = Tracker(sd, tables, decode_row, es_cols, player_id, args.item, out=out,
-                      use_stats=use_stats, stat_max_idx=stat_idx,
+                      effects=effects, use_stats=use_stats, stat_max_idx=stat_idx,
                       use_health=use_health, use_rivals=not args.no_rivals,
                       my_name=my_name, use_names=use_names,
                       use_player_hp=(getattr(args, "player_hp", True)
@@ -1388,6 +1909,10 @@ def main():
     k.add_argument("--name", help="your in-game name (looked up via the relay)")
     k.add_argument("--player", help="your numeric player entity id (alternative to --name)")
     k.add_argument("--item", help="flag tiers that can drop an item whose name contains this")
+    k.add_argument("--no-fx", action="store_true",
+                   help="turn off enemy buff / combat-action alerts")
+    k.add_argument("--fx-probe", action="store_true",
+                   help="discovery mode: log every row from likely buff/combat tables for the enemy")
     k.add_argument("--no-player-hp", action="store_true",
                    help="don't show other players' health in the ranking")
     k.add_argument("--no-rivals", action="store_true",

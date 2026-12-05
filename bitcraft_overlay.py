@@ -14,8 +14,9 @@ SETUP  (normal window): type a character name and press Find, pick the
 OVERLAY (after Start): a small frameless, semi-transparent window that stays on
        top of other windows. Drag it anywhere. Header buttons:
          Setup  - back to the setup window (or right-click anywhere on the overlay)
-         Lock   - click-through: mouse clicks pass to the game (Windows only).
-                  To unlock, hold the mouse over the overlay's header for ~1 second.
+         Lock   - click-through: mouse clicks pass to the game (Windows only). The button turns
+                  into a gold Unlock button, which stays clickable (the overlay accepts a click only
+                  while the pointer is on it). Resting the pointer on it for a second also unlocks.
          A- / A+  smaller / bigger text        X  - quit
        Opacity and the number of ranking rows are set in Setup.
 
@@ -43,6 +44,7 @@ TITLE = f"BitCraft Tracker v{bd.__version__}"
 BG, PANEL, FG, DIM = "#16181d", "#20242c", "#e8eaf0", "#8d93a3"
 BLUE, GREEN, GOLD, RED, TRACK = "#4aa3ff", "#3ecf8e", "#ffd54a", "#ff6b6b", "#2c313c"
 AMBER, PURPLE = "#ffb020", "#b266ff"
+FLASH_RED, DARK_RED, ARMOR_BLUE = "#e5252a", "#5c0d10", "#1f6feb"   # RUN banner (flashing) / ATTACK NOW banner
 HP_SEGS = 6            # blocks in a player's health bar
 LOOKUP = -1            # pseudo-generation used by name-search results
 UNLOCK_DWELL = 1.0     # seconds the pointer must rest on the header to unlock click-through
@@ -110,23 +112,49 @@ def clamp_pos(x, y, screen_w, screen_h, margin=60):
             max(0, min(int(y), screen_h - margin)))
 
 
-def set_click_through(root, enabled):
-    """Make the window ignore the mouse (Windows only). True if it was applied."""
+WS_EX_LAYERED, WS_EX_TRANSPARENT = 0x00080000, 0x00000020
+WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW = 0x08000000, 0x00000080
+
+
+def _ex_style(win, add=0, remove=0, alpha=None):
+    """Windows only: change extended style bits of a Tk window. Only the real top-level window is
+    touched (never Tk's inner drawing window, which can end up blank). True if it was applied."""
     if os.name != "nt":
         return False
     try:
         import ctypes
-        user32 = ctypes.windll.user32
-        GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT = -20, 0x00080000, 0x00000020
-        inner = root.winfo_id()
-        for hwnd in {user32.GetParent(inner) or inner, inner}:
-            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-            style = (style | WS_EX_LAYERED | WS_EX_TRANSPARENT) if enabled \
-                else (style & ~WS_EX_TRANSPARENT)
-            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        u = ctypes.windll.user32
+        u.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        u.GetAncestor.restype = ctypes.c_void_p
+        u.GetParent.argtypes = [ctypes.c_void_p]
+        u.GetParent.restype = ctypes.c_void_p
+        u.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        u.GetWindowLongW.restype = ctypes.c_long
+        u.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        u.SetWindowLongW.restype = ctypes.c_long
+        u.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ubyte,
+                                                 ctypes.c_ulong]
+        win.update_idletasks()
+        inner = win.winfo_id()
+        hwnd = u.GetAncestor(inner, 2) or u.GetParent(inner)    # 2 = GA_ROOT
+        if not hwnd:
+            return False
+        style = u.GetWindowLongW(hwnd, -20)                      # GWL_EXSTYLE
+        u.SetWindowLongW(hwnd, -20, (style | add) & ~remove)
+        if alpha is not None:  # a layered window shows nothing until it has an opacity
+            u.SetLayeredWindowAttributes(hwnd, 0, max(1, min(255, int(alpha * 255))), 2)  # LWA_ALPHA
         return True
     except Exception:
         return False
+
+
+def set_click_through(root, enabled, no_activate=False, alpha=None):
+    """Make the window ignore the mouse (Windows only); with no_activate it also never takes
+    keyboard focus from the game. Pass the window's current opacity as alpha when enabling."""
+    extra = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) if no_activate else 0
+    if enabled:
+        return _ex_style(root, add=WS_EX_LAYERED | WS_EX_TRANSPARENT | extra, alpha=alpha)
+    return _ex_style(root, remove=WS_EX_TRANSPARENT | extra)   # leaves Tk's own layered flag alone
 
 
 class Worker:
@@ -200,6 +228,18 @@ class App:
         self.running = False
         self.error_shown = False
         self.snap = None
+        self._fx_area = True       # is the reserved alert strip shown?
+        self._boost = False        # overlay forced fully opaque while an alert is up
+        self.big = None            # the big centre-of-screen RUN! window (created on first use)
+        self._big_shown = False
+        self._board_h = 1          # ranking height; only grows during a fight so the window doesn't jump
+        self._was_live = False     # was the previous render a fight in progress?
+        self._armed = False        # dwell-unlock only counts once the pointer has left the button
+        self._passthrough = False  # is the overlay currently letting clicks through?
+        self._lock_job = None      # the fast pointer watcher that runs while locked
+        self._fx_mode = "list"     # the alert strip shows either the buff list or a RUN!/ATTACK banner
+        self._last_ui_error = None
+        self._last_run_event = 0   # so each RUN alert beeps once
         self._build()
         self._apply_scale()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -207,6 +247,7 @@ class App:
         self.root.bind("<B1-Motion>", self._drag_move)
         self.root.bind("<Button-3>", lambda e: self._set_mode("setup") if self.mode == "overlay" else None)
         self.root.after(150, self._poll)
+        self.root.after(200, self._tick_fx)
 
     # ------------------------------------------------------------------ layout
     def _label(self, parent, size=9, weight="normal", **kw):
@@ -225,6 +266,7 @@ class App:
         self.header = tk.Frame(r, bg=PANEL)
         self.title_lbl = self._label(self.header, size=8, text=TITLE, fg=DIM, bg=PANEL)
         self.title_lbl.pack(side="left", padx=6)
+        self._hdr_buttons = []
         for text, cmd, attr in (("X", self.close, "x_btn"), ("A+", lambda: self._bump_scale(0.1), "up_btn"),
                                 ("A-", lambda: self._bump_scale(-0.1), "down_btn"),
                                 ("Lock", self._toggle_lock, "lock_btn"),
@@ -234,6 +276,7 @@ class App:
             self._fonted.append((b, 8, "normal", "Segoe UI"))
             b.pack(side="right", padx=1)
             setattr(self, attr, b)
+            self._hdr_buttons.append(b)
 
         # --- settings (setup mode only) ----------------------------------------
         self.settings = tk.Frame(r, bg=BG)
@@ -302,15 +345,36 @@ class App:
                        command=self._redraw, bg=BG, fg=DIM, selectcolor=PANEL,
                        activebackground=BG, activeforeground=FG).grid(
             row=6, column=1, columnspan=2, sticky="w")
+        self.fx_var = tk.BooleanVar(value=bool(self.cfg.get("fx", True)))
+        tk.Checkbutton(top, text="Enemy alerts (ATTACK NOW / RUN)", variable=self.fx_var,
+                       command=self._tick_fx_once, bg=BG, fg=DIM, selectcolor=PANEL,
+                       activebackground=BG, activeforeground=FG).grid(
+            row=7, column=0, columnspan=3, sticky="w", padx=6)
+        self.snd_var = tk.BooleanVar(value=bool(self.cfg.get("fx_sound", True)))
+        tk.Checkbutton(top, text="Alert sound", variable=self.snd_var, bg=BG, fg=DIM,
+                       selectcolor=PANEL, activebackground=BG, activeforeground=FG).grid(
+            row=8, column=0, sticky="w", padx=6)
+        self.probe_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(top, text="Log all enemy effects (discovery)", variable=self.probe_var,
+                       bg=BG, fg=DIM, selectcolor=PANEL, activebackground=BG,
+                       activeforeground=FG).grid(row=8, column=1, columnspan=2, sticky="w")
+        self.big_var = tk.BooleanVar(value=bool(self.cfg.get("fx_big", True)))
+        tk.Checkbutton(top, text="Big RUN! flash in the middle of the screen", variable=self.big_var,
+                       bg=BG, fg=DIM, selectcolor=PANEL, activebackground=BG,
+                       activeforeground=FG).grid(row=9, column=0, columnspan=3, sticky="w", padx=6)
+        tk.Button(top, text="Open data folder", command=self._open_folder, bg=PANEL, fg=FG,
+                  relief="flat", activebackground=PANEL).grid(row=11, column=0, columnspan=2,
+                                                              sticky="w", padx=10, pady=(0, 8))
         self.log = tk.Text(top, height=6, width=40, font=("Consolas", 9), bg=PANEL, fg=DIM,
                            borderwidth=0, highlightthickness=0, wrap="word", state="disabled")
 
         # --- the HUD itself ------------------------------------------------------
         self.body = tk.Frame(r, bg=BG)
         b = self.body
-        self.monster = self._label(b, size=13, weight="bold", text="Waiting for a fight...", anchor="w")
+        self.monster = self._label(b, size=13, weight="bold", text="Waiting for a fight...", anchor="w",
+                                   height=1)
         self.monster.pack(fill="x", padx=8, pady=(6, 0))
-        self.sub = self._label(b, size=9, text="", fg=DIM, anchor="w")
+        self.sub = self._label(b, size=9, text="", fg=DIM, anchor="w", height=1)
         self.sub.pack(fill="x", padx=8)
 
         row = tk.Frame(b, bg=BG)
@@ -318,18 +382,34 @@ class App:
         self._label(row, size=9, text="YOU", fg=DIM).pack(side="left", anchor="s", pady=2)
         self.you = self._label(row, size=24, weight="bold", text="-")
         self.you.pack(side="left", padx=8)
-        self.need = self._label(row, size=9, text="", anchor="w", justify="left")
+        self.need = self._label(row, size=9, text="", anchor="w", justify="left", height=2)
         self.need.pack(side="left", fill="x", expand=True)
 
         self.bar = tk.Canvas(b, width=10, height=40, bg=PANEL, highlightthickness=0)
         self.bar.pack(fill="x", padx=8)
         self.bar.bind("<Configure>", lambda e: self._redraw())
 
-        self.hp_label = self._label(b, size=9, text="", fg=DIM, anchor="w")
+        self.hp_label = self._label(b, size=9, text="", fg=DIM, anchor="w", height=1)
         self.hp_label.pack(fill="x", padx=8, pady=(4, 0))
         self.hp_bar = tk.Canvas(b, width=10, height=10, bg=PANEL, highlightthickness=0)
         self.hp_bar.pack(fill="x", padx=8)
         self.hp_bar.bind("<Configure>", lambda e: self._redraw())
+
+        # alert strip: ONE fixed-height slot. It lists the enemy's buffs/debuffs with their timers, and
+        # turns into a big RUN! / ATTACK NOW banner when one of those alerts fires. Its size never
+        # changes, so the window doesn't resize when an alert appears or ends.
+        self.fx_slot = tk.Frame(b, bg=BG, height=64)
+        self.fx_slot.pack(fill="x", padx=8, pady=(4, 0))
+        self.fx_slot.pack_propagate(False)
+        self.fx_big = self._label(self.fx_slot, size=26, weight="bold", text="", bg=BG, fg="#ffffff",
+                                  anchor="center", height=1)
+        self.fx_small = self._label(self.fx_slot, size=10, weight="bold", text="", bg=BG, fg="#ffffff",
+                                    anchor="center", height=1)
+        self.fx_lines = [self._label(self.fx_slot, size=10, weight="bold", text="", fg=FG, anchor="w",
+                                     height=1) for _ in range(2)]
+        self.fx_status = self._label(self.fx_slot, size=8, text="", fg=DIM, anchor="w", height=1)
+        for w in (*self.fx_lines, self.fx_status):
+            w.pack(fill="x")
 
         self.board_title = self._label(b, size=9, weight="bold", text="Ranking", anchor="w")
         self.board_title.pack(fill="x", padx=8, pady=(6, 1))
@@ -344,10 +424,11 @@ class App:
         self.board.tag_configure("hp_empty", foreground="#3a404c", background=PANEL)
         self.board.tag_configure("hp_dead", foreground="#ffffff", background=PURPLE)
         self.board.tag_configure("dead_name", foreground=PURPLE)
-        self.legend = self._label(b, size=7, text="", fg=DIM, anchor="w")
+        self.legend = self._label(b, size=7, text="", fg=DIM, anchor="w", height=1)
         self.legend.pack(fill="x", padx=8)
 
-        self.status = self._label(b, size=8, text="Pick a character and press Start", fg=DIM, anchor="w")
+        self.status = self._label(b, size=8, text="Pick a character and press Start", fg=DIM, anchor="w",
+                                  height=1)
         self.status.pack(fill="x", padx=8, pady=(4, 6))
 
         self.settings.pack(side="top", fill="x")
@@ -364,7 +445,19 @@ class App:
         self.board.tag_configure("me", font=("Consolas", mono, "bold"))
         self.bar.config(height=round(40 * s))
         self.hp_bar.config(height=round(10 * s))
+        self._wrap = round(42 * 0.56 * mono * self._px_per_pt() + 16)   # pixel width of the ranking table
+        for w in (self.monster, self.sub, self.hp_label, self.status, self.legend, self.fx_big,
+                  self.fx_small, self.fx_status, *self.fx_lines):
+            w.config(wraplength=self._wrap)
+        self.need.config(wraplength=max(120, self._wrap - round(140 * s)))
+        self.fx_slot.config(height=round(64 * s))
         self._redraw()
+
+    def _px_per_pt(self):
+        try:
+            return float(self.root.tk.call("tk", "scaling"))
+        except Exception:
+            return 96 / 72
 
     def _bump_scale(self, delta):
         self.scale = round(min(1.8, max(0.7, self.scale + delta)), 2)
@@ -375,7 +468,7 @@ class App:
             self.alpha = min(100, max(30, int(float(value))))
         except (TypeError, ValueError):
             return
-        if self.mode == "overlay":
+        if self.mode == "overlay" and not self._boost:
             self.root.attributes("-alpha", self.alpha / 100)
 
     # -------------------------------------------------------------- modes / drag
@@ -390,12 +483,14 @@ class App:
                 self.overlay_pos = (x, y)
         self.mode = mode
         r.withdraw()
+        self.status.config(height=1 if mode == "overlay" else 2)
         if mode == "overlay":
             self.settings.pack_forget()
+            self.body.pack(side="top", fill="both", expand=True)
             self.header.pack(side="top", fill="x", before=self.body)
             r.overrideredirect(True)
             r.attributes("-topmost", True)
-            r.attributes("-alpha", self.alpha / 100)
+            r.attributes("-alpha", 1.0 if self._boost else self.alpha / 100)
             r.geometry("")
             sw, sh = r.winfo_screenwidth(), r.winfo_screenheight()
             if not (isinstance(sw, int) and isinstance(sh, int)):
@@ -406,13 +501,33 @@ class App:
             r.geometry("+%d+%d" % clamp_pos(x, y, sw, sh))
         else:
             self.header.pack_forget()
+            self.body.pack(side="top", fill="both", expand=True)
             self.settings.pack(side="top", fill="x", before=self.body)
             r.overrideredirect(False)
             r.attributes("-topmost", False)
             r.attributes("-alpha", 1.0)
             r.geometry("")
         r.update_idletasks()
+        if mode == "setup":  # too tall for this screen? the live view is in the overlay anyway
+            rh, sh = r.winfo_reqheight(), r.winfo_screenheight()
+            if isinstance(rh, int) and isinstance(sh, int) and rh > sh - 120:
+                self.body.pack_forget()
+                r.update_idletasks()
         r.deiconify()
+        r.update()  # let Windows finish switching between a framed and a frameless window
+        r.lift()
+        if mode == "setup":
+            # come to the front even over a borderless game, without staying on top afterwards
+            r.attributes("-topmost", True)
+            r.after(300, self._drop_topmost)
+            try:
+                r.focus_force()
+            except Exception:
+                pass
+
+    def _drop_topmost(self):
+        if self.mode == "setup":
+            self.root.attributes("-topmost", False)
 
     def _back_to_overlay(self):
         if self.running:
@@ -440,33 +555,78 @@ class App:
     def _toggle_lock(self):
         self._set_lock(not self.locked)
 
+    def _apply_passthrough(self, flag):
+        """Let clicks through the overlay (True) or accept them again (False)."""
+        if flag:
+            ok = set_click_through(self.root, True,
+                                   alpha=1.0 if self._boost else self.alpha / 100)
+        else:
+            ok = set_click_through(self.root, False)
+        if ok:
+            self._passthrough = flag
+        return ok
+
     def _set_lock(self, on):
         if on == self.locked:
             return
-        if on and not set_click_through(self.root, True):
-            self.status.config(text="Click-through isn't available here (Windows only)", fg=RED)
+        if not self._apply_passthrough(on):
+            if on:
+                self.status.config(text="Click-through isn't available here (Windows only)", fg=RED)
             return
-        if not on and self.locked:
-            set_click_through(self.root, False)
         self.locked = on
         self.hover_since = None
-        self.lock_btn.config(text="Unlock" if on else "Lock")
-        self.title_lbl.config(text="LOCKED - rest the mouse here to unlock" if on else TITLE,
-                              fg=GOLD if on else DIM)
+        self._armed = False   # a dwell-unlock only counts after the pointer has left the button once
+        self._lock_style(on)
+        if on and self._lock_job is None:
+            self._lock_tick()
 
-    def _watch_unlock(self):
-        """While click-through is on, resting the pointer on the header unlocks it."""
+    def _lock_style(self, on):
+        """Locked: the header shows only a gold Unlock button. Unlocked: the normal buttons."""
+        for b in self._hdr_buttons:
+            b.pack_forget()
+        if on:
+            self.lock_btn.pack(side="right", padx=1)
+            self.lock_btn.config(text="Unlock", bg=GOLD, fg="#111111", activebackground=GOLD,
+                                 activeforeground="#111111")
+        else:
+            for b in self._hdr_buttons:
+                b.pack(side="right", padx=1)
+            self.lock_btn.config(text="Lock", bg=PANEL, fg=FG, activebackground=BG,
+                                 activeforeground=FG)
+
+    def _lock_tick(self):
+        """While locked, watch the pointer often so the Unlock button can be clicked."""
+        self._lock_job = None
+        if not self.locked:
+            return
+        try:
+            self._watch_lock()
+        except Exception as e:
+            self._ui_error("lock", e)
+        if self.locked:
+            self._lock_job = self.root.after(50, self._lock_tick)
+
+    def _watch_lock(self):
+        """While locked the overlay lets clicks through, EXCEPT while the pointer is on the Unlock
+        button, so the button can be clicked. Resting the pointer on it also unlocks (a backup)."""
         if not self.locked:
             return
         try:
             px, py = self.root.winfo_pointerxy()
-            x0, y0 = self.header.winfo_rootx(), self.header.winfo_rooty()
-            x1, y1 = x0 + self.header.winfo_width(), y0 + self.header.winfo_height()
-            inside = x0 <= px <= x1 and y0 <= py <= y1
+            btn = self.lock_btn
+            x0, y0 = btn.winfo_rootx(), btn.winfo_rooty()
+            x1, y1 = x0 + btn.winfo_width(), y0 + btn.winfo_height()
+            slack = 6
+            inside = x0 - slack <= px <= x1 + slack and y0 - slack <= py <= y1 + slack
         except (TypeError, ValueError):
             return
+        if (not inside) != self._passthrough:
+            self._apply_passthrough(not inside)
         if not inside:
+            self._armed = True
             self.hover_since = None
+        elif not self._armed:
+            return
         elif self.hover_since is None:
             self.hover_since = time.monotonic()
         elif time.monotonic() - self.hover_since >= UNLOCK_DWELL:
@@ -562,9 +722,21 @@ class App:
             self.status.config(text=f"No character found named {self.name_var.get().strip()!r}", fg=RED)
 
     # ----------------------------------------------------------------- actions
+    def _open_folder(self):
+        """Open the folder holding settings.json, effects.json, fx_report.txt and crash.log."""
+        path = bd.app_data_dir()
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", path])
+        except Exception:
+            self.status.config(text=f"Data folder: {path}", fg=DIM)
+
     def _toggle_log(self):
         if self.log_var.get():
-            self.log.grid(row=7, column=0, columnspan=3, sticky="we", padx=10, pady=(0, 10))
+            self.log.grid(row=10, column=0, columnspan=3, sticky="we", padx=10, pady=(0, 10))
         else:
             self.log.grid_remove()
 
@@ -600,7 +772,8 @@ class App:
         args = types.SimpleNamespace(region=region, name=p["username"], player=p["entity_id"],
                                      item=self.item_var.get().strip() or None,
                                      no_rivals=False, debug=False,
-                                     player_hp=bool(self.hp_var.get()))
+                                     player_hp=bool(self.hp_var.get()),
+                                     fx=bool(self.fx_var.get()), fx_probe=bool(self.probe_var.get()))
         self.snap = None
         self.error_shown = False
         self._set_running(True)
@@ -625,7 +798,8 @@ class App:
         self.cfg.update(name=self.name_var.get().strip(), item=self.item_var.get().strip(),
                         selected=self.selected, show_log=bool(self.log_var.get()),
                         scale=self.scale, opacity=self.alpha, rows=self._rows_limit(),
-                        player_hp=bool(self.hp_var.get()),
+                        player_hp=bool(self.hp_var.get()), fx=bool(self.fx_var.get()),
+                        fx_sound=bool(self.snd_var.get()), fx_big=bool(self.big_var.get()),
                         overlay_x=self.overlay_pos[0], overlay_y=self.overlay_pos[1])
         region = self._region()
         if region is not None:
@@ -636,6 +810,35 @@ class App:
 
     # ------------------------------------------------------------------ events
     def _poll(self):
+        try:
+            try:
+                self._poll_once()
+            except Exception as e:  # one bad update must never stop the window from updating
+                self._ui_error("update", e)
+            try:
+                self._watch_lock()  # independent of the update, so it always gets a chance to run
+            except Exception as e:
+                self._ui_error("unlock", e)
+        finally:
+            self.root.after(150, self._poll)
+
+    def _ui_error(self, where, e):
+        key = (where, type(e).__name__, str(e)[:80])
+        if key == self._last_ui_error:
+            return  # don't repeat the same problem every 150 ms
+        self._last_ui_error = key
+        import traceback
+        try:
+            self._log(f"[ui error] {where}: {type(e).__name__}: {e}")
+        except Exception:
+            pass
+        try:  # a windowed exe has no console, so keep a record
+            with open(os.path.join(bd.app_data_dir(), "crash.log"), "a") as f:
+                f.write(time.strftime("%Y-%m-%d %H:%M:%S") + "\n" + traceback.format_exc() + "\n")
+        except OSError:
+            pass
+
+    def _poll_once(self):
         latest = None
         try:
             while True:
@@ -652,6 +855,8 @@ class App:
                     if payload.startswith("[note]"):  # surface notes (e.g. health coverage) on screen
                         self.status.config(text=payload[7:107],
                                            fg=GOLD if "No data" in payload or "rejected" in payload else DIM)
+                    elif payload.startswith("[fx] no live"):
+                        self.status.config(text="enemy alerts off: no buff/combat table found (Setup > Open data folder)", fg=GOLD)
                 elif kind == "status":
                     self.status.config(text=payload, fg=DIM)
                 elif kind == "error":
@@ -667,8 +872,6 @@ class App:
             pass
         if latest is not None:
             self.render(latest)
-        self._watch_unlock()
-        self.root.after(150, self._poll)
 
     # --------------------------------------------------------------- rendering
     def _redraw(self):
@@ -686,6 +889,7 @@ class App:
     def render(self, snap):
         self.snap = snap
         fight, fin = snap.get("fight"), snap.get("finished")
+        was_live, self._was_live = self._was_live, bool(fight)   # a new fight starts with a fresh size
         if fight:
             data = fight
             self.monster.config(text=fight["enemy"])
@@ -710,6 +914,7 @@ class App:
             self._draw_bar(None)
             self._draw_hp(None)
             self._write_board("Ranking", [])
+            self._tick_fx_once()
             return
 
         value, top = data["value"], data["top"]
@@ -726,7 +931,8 @@ class App:
             self.need.config(text="", fg=DIM)
         self._draw_bar(data)
         self._draw_hp(fight)
-        self._write_board(title, rows)
+        self._write_board(title, rows, grow_only=bool(fight) and was_live)
+        self._tick_fx_once()
 
     def _draw_bar(self, d):
         c = self.bar
@@ -767,13 +973,15 @@ class App:
         else:
             self.hp_label.config(text=f"Enemy HP {hp:g}")
 
-    def _write_board(self, title, rows):
+    def _write_board(self, title, rows, grow_only=False):
         self.board_title.config(text=title)
         show_hp = bool(self.hp_var.get())
-        self.legend.config(text="HP  green >50%   amber <50%   red <=10%   purple = dead   (max HP estimated)"
+        self.legend.config(text="HP  green >50%  amber <50%  red <=10%  purple = dead"
                            if show_hp else "")
         t = self.board
-        t.config(state="normal", height=1 + len(rows))
+        lines = 1 + len(rows)
+        self._board_h = max(self._board_h, lines) if grow_only else lines   # no jumping mid-fight
+        t.config(state="normal", height=self._board_h)
         t.delete("1.0", "end")
 
         def put(text, tag=None):
@@ -802,6 +1010,174 @@ class App:
         t.config(state="disabled")
         if me_line:
             t.see(f"{me_line}.0")
+
+    # ------------------------------------------------------- enemy effect alerts
+    def _tick_fx(self):
+        try:
+            self._tick_fx_once()
+        except Exception as e:
+            self._ui_error("alerts", e)
+        finally:
+            self.root.after(200, self._tick_fx)
+
+    def _beep(self):
+        if not self.snd_var.get():
+            return
+        try:
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONHAND)
+        except Exception:
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+
+    def _set_fx_area(self, on):
+        """Show or hide the whole alert strip (when 'Enemy alerts' is switched off)."""
+        if on == self._fx_area:
+            return
+        self._fx_area = on
+        if on:
+            self.fx_slot.pack(fill="x", padx=8, pady=(4, 0), before=self.board_title)
+        else:
+            self.fx_slot.pack_forget()
+
+    def _set_fx_mode(self, mode):
+        """The slot shows a banner (RUN! / ATTACK NOW) or the buff list. Same size either way."""
+        if mode == self._fx_mode:
+            return
+        self._fx_mode = mode
+        for w in (self.fx_big, self.fx_small, *self.fx_lines, self.fx_status):
+            w.pack_forget()
+        if mode == "banner":
+            self.fx_big.pack(fill="x")
+            self.fx_small.pack(fill="x")
+        else:
+            for w in self.fx_lines:
+                w.pack(fill="x")
+            self.fx_status.pack(fill="x")
+
+    @staticmethod
+    def _buff_line(b, now):
+        bits = [b["name"]]
+        if b.get("armor") is not None:
+            bits.append(f"Armor {b['armor']:+g}%")
+        if b.get("strength") is not None:
+            bits.append(f"Str {b['strength']:+g}%")
+        if b.get("expires_at") is not None:
+            bits.append(f"{max(0, b['expires_at'] - now):.0f}s")
+        return "  ".join(bits)
+
+    @staticmethod
+    def _tbl(table, rows):
+        return "NOT FOUND" if not table else f"OK ({rows} rows)"
+
+    def _alpha_boost(self, active):
+        """Fully opaque while an alert is up, so it is easy to see through the overlay's transparency."""
+        if active == self._boost:
+            return
+        self._boost = active
+        if self.mode == "overlay":
+            self.root.attributes("-alpha", 1.0 if active else self.alpha / 100)
+
+    def _big_alert(self, title, sub, bg):
+        """A large flashing banner in the middle of the screen; clicks go through it and it never
+        takes focus from the game."""
+        if not self.big_var.get():
+            self._hide_big()
+            return
+        if self.big is None:
+            self.big = tk.Toplevel(self.root)
+            self.big.overrideredirect(True)
+            self.big_title = tk.Label(self.big, text="", font=("Segoe UI", 60, "bold"), fg="#ffffff",
+                                      padx=60, pady=4)
+            self.big_sub = tk.Label(self.big, text="", font=("Segoe UI", 18, "bold"), fg="#ffffff",
+                                    pady=6)
+            self.big_title.pack()
+            self.big_sub.pack(fill="x")
+            self.big.withdraw()
+        for w in (self.big, self.big_title, self.big_sub):
+            w.config(bg=bg)
+        self.big_title.config(text=title)
+        self.big_sub.config(text=sub if len(sub) <= 36 else sub[:33] + "...")
+        if not self._big_shown:
+            self.big.update_idletasks()
+            sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+            w = self.big.winfo_reqwidth()
+            if not (isinstance(sw, int) and isinstance(sh, int)):
+                sw, sh = 1920, 1080
+            if not isinstance(w, int):
+                w = 520
+            self.big.geometry("+%d+%d" % (max(0, (sw - w) // 2), int(sh * 0.10)))
+            self.big.deiconify()
+            self.big.attributes("-topmost", True)
+            set_click_through(self.big, True, no_activate=True, alpha=1.0)
+            self._big_shown = True
+
+    def _hide_big(self):
+        if self.big is not None and self._big_shown:
+            self.big.withdraw()
+            self._big_shown = False
+
+    def _tick_fx_once(self, now=None):
+        """RUN! (flashing red) and ATTACK NOW (blue), driven by the clock so the countdowns keep
+        moving between updates. With no alert, the strip lists the enemy's buffs and debuffs with
+        their timers. RUN! takes priority over ATTACK NOW."""
+        now = time.time() if now is None else now
+        fight = (self.snap or {}).get("fight")
+        enabled = bool(self.fx_var.get())
+        self._set_fx_area(enabled)
+        fx = fight.get("fx") if (fight and enabled) else None
+        run = fx.get("run") if fx else None
+        armor = fx.get("armor") if fx else None
+        run_on = bool(run and run["expires_at"] > now)
+        armor_on = bool(armor and (armor["expires_at"] is None or armor["expires_at"] > now))
+        if run_on or armor_on:
+            self._set_fx_mode("banner")
+            if run_on:
+                bg = FLASH_RED if int(now * 3) % 2 == 0 else DARK_RED     # about 1.5 flashes a second
+                big, small = "RUN!", f"{run['name']}   {max(0, run['expires_at'] - now):.0f}s"
+                if run["event"] != self._last_run_event:
+                    self._last_run_event = run["event"]
+                    self._beep()
+            else:
+                left = "" if armor["expires_at"] is None else f"   {max(0, armor['expires_at'] - now):.0f}s"
+                bg, big = ARMOR_BLUE, "ATTACK NOW"
+                small = f"Armor {armor['pct']:+g}%   {' + '.join(armor['names'])}{left}"
+            for w in (self.fx_slot, self.fx_big, self.fx_small):
+                w.config(bg=bg)
+            self.fx_big.config(text=big, fg="#ffffff")
+            self.fx_small.config(text=small, fg="#ffffff")
+        else:
+            self._set_fx_mode("list")
+            for w in (self.fx_slot, self.fx_big, self.fx_small):
+                w.config(bg=BG)
+            texts, colours, status = ["", ""], [FG, FG], ""
+            if fight and enabled and fx is None:
+                texts[0], colours[0] = "Enemy alerts unavailable", DIM
+                status = "see Setup > Open data folder"
+            elif fight and enabled:
+                buffs = sorted((b for b in fx.get("buffs", [])
+                                if b["expires_at"] is None or b["expires_at"] > now),
+                               key=lambda b: (b["expires_at"] is None, b["expires_at"] or 0))
+                if not buffs:
+                    texts[0], colours[0] = "No enemy buffs", DIM
+                for i, b in enumerate(buffs[:2]):
+                    texts[i] = self._buff_line(b, now)
+                    colours[i] = GOLD if (b.get("armor") or 0) < 0 else FG
+                if len(buffs) > 2:
+                    texts[1] += f"   +{len(buffs) - 2} more"
+                st = fx.get("status") or {}
+                status = (f"buffs: {self._tbl(st.get('buffs'), st.get('buff_rows', 0))}   "
+                          f"actions: {self._tbl(st.get('actions'), st.get('action_rows', 0))}")
+            for w, t, c in zip(self.fx_lines, texts, colours):
+                w.config(text=t, fg=c)
+            self.fx_status.config(text=status)
+        self._alpha_boost(run_on or armor_on)
+        if run_on:
+            self._big_alert("RUN!", run["name"], bg)
+        else:
+            self._hide_big()
 
     def run(self):
         self.root.mainloop()

@@ -23,7 +23,11 @@ enemy's remaining health, and every player's ranking (yours highlighted).
 - "N more for top tier" readout, turning green when you reach it
 - Enemy HP as totals, plus total damage dealt by everyone
 - Live ranking of all players on the monster, your row highlighted
+- Player health bars in the ranking: green above 50%, amber below 50%, red at 10% or less,
+  and a purple **DEAD** label, so you can see who is going down
 - Full final ranking after a kill
+- **ATTACK NOW** banner (blue, with a countdown) while the enemy has an armor-reduction buff, and a
+  flashing red **RUN!** banner (with a beep) the moment a dangerous combat action such as a ground slam starts
 - Pick any character by name; the region fills in automatically (and can be changed)
 - Frameless, semi-transparent, always-on-top overlay: drag it anywhere, change
   opacity and text size, optional click-through "Lock" mode (Windows)
@@ -44,8 +48,8 @@ Grab `BitCraftTracker.exe` from the [Releases](../../releases) page and run it.
 2. Pick your character from the list. Its region fills in; change it if needed.
 3. Press **Start**. The window turns into the overlay.
 4. Go fight. Right-click the overlay or press **Setup** to come back to settings.
-   **Lock** makes the overlay click-through; rest the mouse on its header for
-   about a second to unlock it.
+   **Lock** makes the overlay click-through; the button turns into a gold **Unlock** button that you click
+   to unlock (resting the pointer on it for a second also works).
 
 Settings are saved in `%APPDATA%\BitCraftTracker\settings.json`.
 
@@ -63,6 +67,30 @@ python bitcraft_overlay.py
 Double-click `build.bat` (it installs PyInstaller and builds `dist\BitCraftTracker.exe`).
 Pushing a tag such as `v1.0.0` also builds and publishes it automatically through
 GitHub Actions (`.github/workflows/release.yml`).
+
+## Enemy alerts (ATTACK NOW / RUN)
+
+The tool finds the game's buff and combat-action tables by their structure and shows armor-reduction
+buffs and dangerous attacks for the monster you are fighting. What counts is listed in
+`%APPDATA%\BitCraftTracker\effects.json` (created on first run, safe to edit):
+
+- `run_actions` - combat actions (ids or names) that trigger the RUN alert
+- `run_buffs` - buffs that trigger RUN when they appear on the enemy
+- `armor_hints` - buffs / actions known to change armor, as a percentage, for when a description doesn't say
+- `names` - id -> name, for buffs/actions whose name the game's tables don't supply
+- `run_seconds`, `action_armor_seconds` - how long the banners stay up
+
+The alerts sit in a reserved strip under the enemy health, so the overlay never changes size when one
+appears; the overlay turns fully opaque during an alert, and an optional big flashing **RUN!** appears in the
+middle of the screen (clicks pass through it and it never takes focus from the game).
+
+The strip lists the enemy's buffs and debuffs by name with seconds left, and shows which tables it is connected
+to (for example `buffs: OK (3 rows)   actions: NOT FOUND`). A `fx_report.txt` is saved to the data folder each time
+tracking starts (Setup > Open data folder): it lists what was detected and every table that might be the right one.
+
+If alerts don't appear, tick **Log all enemy effects (discovery)** in Setup, fight a boss, and read the
+`[fx]` lines in the log (also saved to `fx_capture.txt`): they show which tables were found and every row the enemy produced.
+
 
 ## Command-line tools
 
@@ -98,6 +126,19 @@ maintainers for making this data available.
 - Loot-list probabilities are shown as each entry's share of its list; the game's
   exact roll rules have not been verified.
 - Click-through (Lock) works on Windows only.
+- Enemy alerts rely on tables that are detected by structure rather than documented names, and buff
+  timers assume the game and your PC clocks roughly agree (otherwise the countdown starts when the
+  buff is first seen). Treat the timers as approximate.
+- Player health bars are a best effort: a player's maximum health is **estimated** as the
+  highest health seen for them this session (so someone first seen already hurt can look
+  healthier than they are), and "dead" means health at 0. If the relay has no health data
+  for players, the bars show `--`. Untick *Player health bars* in Setup to turn them off.
+
+#Bugs
+
+-Window Resizing automatically
+-Trouble Locking and unlocking overlay
+
 
 ## License
 

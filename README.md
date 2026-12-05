@@ -1,5 +1,7 @@
 # BitCraft Contribution Tracker
 
+DOWNLOAD WINDOWS FILE AT <a href="[https://example.com](https://example.com](https://github.com/dadazaza/Live-dungeon-Contribution/releases)">Link Text</a>
+
 A small in-game overlay for **BitCraft Online** that shows your live damage
 contribution against a monster, how far you are from the top loot tier, the
 enemy's remaining health, and every player's ranking (yours highlighted).

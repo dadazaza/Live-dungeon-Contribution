@@ -18,7 +18,7 @@ enemy's remaining health, and every player's ranking (yours highlighted).
 
 #INITIAL SETTINGS
 
-<img width="344" height="661" alt="image" src="https://github.com/user-attachments/assets/b7e2a607-e55e-46e4-8557-90ac5107bc64" />
+<img width="330" height="495" alt="initial setup" src="https://github.com/user-attachments/assets/c965da92-e665-4539-b414-5f29ed973223" />
 
 
 ## Features

@@ -1,4 +1,3 @@
-<img width="313" height="532" alt="v1 4 0" src="https://github.com/user-attachments/assets/3267fb8d-3737-41d8-9f0f-7deef2f0b6d8" />
 # BitCraft Contribution Tracker
 
 DOWNLOAD WINDOWS FILE AT [DOWNLOAD HERE](https://github.com/dadazaza/Live-dungeon-Contribution/releases "Title")

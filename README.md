@@ -1,3 +1,4 @@
+<img width="313" height="532" alt="v1 4 0" src="https://github.com/user-attachments/assets/3267fb8d-3737-41d8-9f0f-7deef2f0b6d8" />
 # BitCraft Contribution Tracker
 
 DOWNLOAD WINDOWS FILE AT [DOWNLOAD HERE](https://github.com/dadazaza/Live-dungeon-Contribution/releases "Title")
@@ -13,7 +14,8 @@ enemy's remaining health, and every player's ranking (yours highlighted).
 
 #OVERLAY 88 OPACITY
 
-<img width="331" height="311" alt="image" src="https://github.com/user-attachments/assets/d3b832c8-df4f-4774-ae68-2426f12e9868" />
+<img width="313" height="532" alt="v1 4 0" src="https://github.com/user-attachments/assets/cec7b9c9-7903-46b1-900f-e130a4fe29da" />
+
 
 #INITIAL SETTINGS
 
@@ -72,6 +74,12 @@ Pushing a tag such as `v1.0.0` also builds and publishes it automatically throug
 GitHub Actions (`.github/workflows/release.yml`).
 
 ## Enemy alerts (ATTACK NOW / RUN)
+
+<img width="331" height="428" alt="attsks" src="https://github.com/user-attachments/assets/1e4980ce-adf7-4a15-bc74-1d6764f2e0da" />
+<img width="1348" height="695" alt="attack" src="https://github.com/user-attachments/assets/1e657995-8e9c-4136-904c-e08d94aa5e2d" />
+
+
+
 
 The tool finds the game's buff and combat-action tables by their structure and shows armor-reduction
 buffs and dangerous attacks for the monster you are fighting. What counts is listed in

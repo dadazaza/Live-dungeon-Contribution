@@ -44,7 +44,7 @@ TITLE = f"BitCraft Tracker v{bd.__version__}"
 BG, PANEL, FG, DIM = "#16181d", "#20242c", "#e8eaf0", "#8d93a3"
 BLUE, GREEN, GOLD, RED, TRACK = "#4aa3ff", "#3ecf8e", "#ffd54a", "#ff6b6b", "#2c313c"
 AMBER, PURPLE = "#ffb020", "#b266ff"
-FLASH_RED, DARK_RED, ARMOR_BLUE = "#e5252a", "#5c0d10", "#1f6feb"   # RUN banner (flashing) / ATTACK NOW banner
+FLASH_RED, DARK_RED, ATTACK_GREEN = "#e5252a", "#5c0d10", "#16a34a"   # RUN! banner (flashing) / ATTACK! banner
 HP_SEGS = 6            # blocks in a player's health bar
 LOOKUP = -1            # pseudo-generation used by name-search results
 UNLOCK_DWELL = 1.0     # seconds the pointer must rest on the header to unlock click-through
@@ -237,7 +237,8 @@ class App:
         self._armed = False        # dwell-unlock only counts once the pointer has left the button
         self._passthrough = False  # is the overlay currently letting clicks through?
         self._lock_job = None      # the fast pointer watcher that runs while locked
-        self._fx_mode = "list"     # the alert strip shows either the buff list or a RUN!/ATTACK banner
+        self._cover = None         # which banner covers the HUD right now: None, "run" or "attack"
+        self._loot_area = False    # is the loot box under the final ranking shown?
         self._last_ui_error = None
         self._last_run_event = 0   # so each RUN alert beeps once
         self._build()
@@ -362,6 +363,11 @@ class App:
         tk.Checkbutton(top, text="Big RUN! flash in the middle of the screen", variable=self.big_var,
                        bg=BG, fg=DIM, selectcolor=PANEL, activebackground=BG,
                        activeforeground=FG).grid(row=9, column=0, columnspan=3, sticky="w", padx=6)
+        self.loot_var = tk.BooleanVar(value=bool(self.cfg.get("loot", True)))
+        tk.Checkbutton(top, text="Show loot in the final report", variable=self.loot_var,
+                       command=self._update_loot, bg=BG, fg=DIM, selectcolor=PANEL,
+                       activebackground=BG, activeforeground=FG).grid(
+            row=12, column=0, columnspan=3, sticky="w", padx=6)
         tk.Button(top, text="Open data folder", command=self._open_folder, bg=PANEL, fg=FG,
                   relief="flat", activebackground=PANEL).grid(row=11, column=0, columnspan=2,
                                                               sticky="w", padx=10, pady=(0, 8))
@@ -395,16 +401,12 @@ class App:
         self.hp_bar.pack(fill="x", padx=8)
         self.hp_bar.bind("<Configure>", lambda e: self._redraw())
 
-        # alert strip: ONE fixed-height slot. It lists the enemy's buffs/debuffs with their timers, and
-        # turns into a big RUN! / ATTACK NOW banner when one of those alerts fires. Its size never
-        # changes, so the window doesn't resize when an alert appears or ends.
-        self.fx_slot = tk.Frame(b, bg=BG, height=64)
+        # buff strip: the tracked buffs on the enemy (names + seconds left) and what we are connected to.
+        # Fixed height, so the window never changes size when buffs come and go. RUN!/ATTACK! banners
+        # cover the whole HUD instead (see self.cover below).
+        self.fx_slot = tk.Frame(b, bg=BG, height=52)
         self.fx_slot.pack(fill="x", padx=8, pady=(4, 0))
         self.fx_slot.pack_propagate(False)
-        self.fx_big = self._label(self.fx_slot, size=26, weight="bold", text="", bg=BG, fg="#ffffff",
-                                  anchor="center", height=1)
-        self.fx_small = self._label(self.fx_slot, size=10, weight="bold", text="", bg=BG, fg="#ffffff",
-                                    anchor="center", height=1)
         self.fx_lines = [self._label(self.fx_slot, size=10, weight="bold", text="", fg=FG, anchor="w",
                                      height=1) for _ in range(2)]
         self.fx_status = self._label(self.fx_slot, size=8, text="", fg=DIM, anchor="w", height=1)
@@ -427,9 +429,25 @@ class App:
         self.legend = self._label(b, size=7, text="", fg=DIM, anchor="w", height=1)
         self.legend.pack(fill="x", padx=8)
 
+        # Loot box: sits under the final ranking, fixed size, shown only after a fight
+        self.loot_title = self._label(b, size=9, weight="bold", text="Loot received", fg=GOLD,
+                                      anchor="w", height=1)
+        self.loot_box = tk.Text(b, height=4, width=42, font=("Consolas", 10), bg=PANEL, fg=FG,
+                                borderwidth=0, highlightthickness=0, wrap="none", state="disabled")
+        self.loot_box.tag_configure("dim", foreground=DIM)
         self.status = self._label(b, size=8, text="Pick a character and press Start", fg=DIM, anchor="w",
                                   height=1)
         self.status.pack(fill="x", padx=8, pady=(4, 6))
+
+        # Alert banner: a green ATTACK! or red RUN! panel placed over the whole HUD (everything under the
+        # header) while an alert is active. Built hidden; shown with place() so it sits on top.
+        self.cover = tk.Frame(b, bg=ATTACK_GREEN)
+        self.cover_big = self._label(self.cover, size=40, weight="bold", text="", bg=ATTACK_GREEN,
+                                     fg="#ffffff", anchor="center")
+        self.cover_small = self._label(self.cover, size=14, weight="bold", text="", bg=ATTACK_GREEN,
+                                       fg="#ffffff", anchor="center", justify="center")
+        self.cover_big.place(relx=0.5, rely=0.38, anchor="center")
+        self.cover_small.place(relx=0.5, rely=0.68, anchor="center")
 
         self.settings.pack(side="top", fill="x")
         self.body.pack(side="top", fill="both", expand=True)
@@ -442,15 +460,16 @@ class App:
             widget.config(font=(family, max(7, round(size * s)), weight))
         mono = max(7, round(10 * s))
         self.board.config(font=("Consolas", mono))
+        self.loot_box.config(font=("Consolas", mono))
         self.board.tag_configure("me", font=("Consolas", mono, "bold"))
         self.bar.config(height=round(40 * s))
         self.hp_bar.config(height=round(10 * s))
         self._wrap = round(42 * 0.56 * mono * self._px_per_pt() + 16)   # pixel width of the ranking table
-        for w in (self.monster, self.sub, self.hp_label, self.status, self.legend, self.fx_big,
-                  self.fx_small, self.fx_status, *self.fx_lines):
+        for w in (self.monster, self.sub, self.hp_label, self.status, self.legend, self.fx_status,
+                  self.cover_small, self.loot_title, *self.fx_lines):
             w.config(wraplength=self._wrap)
         self.need.config(wraplength=max(120, self._wrap - round(140 * s)))
-        self.fx_slot.config(height=round(64 * s))
+        self.fx_slot.config(height=round(52 * s))
         self._redraw()
 
     def _px_per_pt(self):
@@ -773,7 +792,8 @@ class App:
                                      item=self.item_var.get().strip() or None,
                                      no_rivals=False, debug=False,
                                      player_hp=bool(self.hp_var.get()),
-                                     fx=bool(self.fx_var.get()), fx_probe=bool(self.probe_var.get()))
+                                     fx=bool(self.fx_var.get()), fx_probe=bool(self.probe_var.get()),
+                                     loot=bool(self.loot_var.get()))
         self.snap = None
         self.error_shown = False
         self._set_running(True)
@@ -800,6 +820,7 @@ class App:
                         scale=self.scale, opacity=self.alpha, rows=self._rows_limit(),
                         player_hp=bool(self.hp_var.get()), fx=bool(self.fx_var.get()),
                         fx_sound=bool(self.snd_var.get()), fx_big=bool(self.big_var.get()),
+                        loot=bool(self.loot_var.get()),
                         overlay_x=self.overlay_pos[0], overlay_y=self.overlay_pos[1])
         region = self._region()
         if region is not None:
@@ -915,6 +936,7 @@ class App:
             self._draw_hp(None)
             self._write_board("Ranking", [])
             self._tick_fx_once()
+            self._update_loot()
             return
 
         value, top = data["value"], data["top"]
@@ -933,6 +955,7 @@ class App:
         self._draw_hp(fight)
         self._write_board(title, rows, grow_only=bool(fight) and was_live)
         self._tick_fx_once()
+        self._update_loot()
 
     def _draw_bar(self, d):
         c = self.bar
@@ -1015,6 +1038,7 @@ class App:
     def _tick_fx(self):
         try:
             self._tick_fx_once()
+            self._update_loot()
         except Exception as e:
             self._ui_error("alerts", e)
         finally:
@@ -1032,6 +1056,52 @@ class App:
             except Exception:
                 pass
 
+    def _set_loot_area(self, on):
+        if on == self._loot_area:
+            return
+        self._loot_area = on
+        if on:
+            self.loot_title.pack(fill="x", padx=8, pady=(6, 1), before=self.status)
+            self.loot_box.pack(fill="x", padx=8, before=self.status)
+        else:
+            self.loot_title.pack_forget()
+            self.loot_box.pack_forget()
+
+    def _update_loot(self, now=None):
+        """The loot you received, under the final ranking. Fixed size (title + 4 lines), shown only
+        once a fight has ended and hidden again when the next one starts."""
+        now = time.time() if now is None else now
+        snap = self.snap or {}
+        show = bool(self.loot_var.get() and snap.get("finished") and not snap.get("fight"))
+        self._set_loot_area(show)
+        if not show:
+            return
+        loot, title, dim = snap.get("loot"), "Loot received", False
+        if not snap.get("loot_available"):
+            lines, dim = ["Loot unavailable: no inventory", "table found. See fx_report.txt", "(Setup > Open data folder)"], True
+        elif loot is None:
+            lines, dim = ["No loot data for this fight."], True
+        else:
+            items, waiting = loot["items"], (not loot["done"]) and now < loot["until"]
+            if waiting:
+                title = f"Loot received   (watching {max(1, int(loot['until'] - now) + 1)}s)"
+            if loot.get("note"):
+                lines, dim = [loot["note"]], True
+            elif items:
+                shown = items if len(items) <= 4 else items[:3]
+                lines = [f"{q}x {n}" for n, q in shown]
+                if len(items) > 4:
+                    lines.append(f"+{len(items) - 3} more kinds of item")
+            else:
+                lines, dim = (["Waiting for loot..."] if waiting else ["No new items detected"]), True
+        self.loot_title.config(text=title)
+        t = self.loot_box
+        t.config(state="normal")
+        t.delete("1.0", "end")
+        for ln in lines:
+            t.insert("end", ln + "\n", "dim") if dim else t.insert("end", ln + "\n")
+        t.config(state="disabled")
+
     def _set_fx_area(self, on):
         """Show or hide the whole alert strip (when 'Enemy alerts' is switched off)."""
         if on == self._fx_area:
@@ -1042,28 +1112,32 @@ class App:
         else:
             self.fx_slot.pack_forget()
 
-    def _set_fx_mode(self, mode):
-        """The slot shows a banner (RUN! / ATTACK NOW) or the buff list. Same size either way."""
-        if mode == self._fx_mode:
+    def _set_cover(self, state, bg=None, big="", small=""):
+        """Show the green/red banner over the whole HUD (state 'attack'/'run'), or hide it (None)."""
+        if state is None:
+            if self._cover is not None:
+                self.cover.place_forget()
+                self._cover = None
             return
-        self._fx_mode = mode
-        for w in (self.fx_big, self.fx_small, *self.fx_lines, self.fx_status):
-            w.pack_forget()
-        if mode == "banner":
-            self.fx_big.pack(fill="x")
-            self.fx_small.pack(fill="x")
-        else:
-            for w in self.fx_lines:
-                w.pack(fill="x")
-            self.fx_status.pack(fill="x")
+        for w in (self.cover, self.cover_big, self.cover_small):
+            w.config(bg=bg)
+        self.cover_big.config(text=big)
+        self.cover_small.config(text=small)
+        if self._cover is None:
+            self.cover.place(x=0, y=0, relwidth=1, relheight=1)
+            self.cover.lift()
+        self._cover = state
 
     @staticmethod
     def _buff_line(b, now):
         bits = [b["name"]]
-        if b.get("armor") is not None:
-            bits.append(f"Armor {b['armor']:+g}%")
-        if b.get("strength") is not None:
-            bits.append(f"Str {b['strength']:+g}%")
+        if b.get("text"):
+            bits.append(b["text"])
+        else:
+            if b.get("armor") is not None:
+                bits.append(f"Armor {b['armor']:+g}%")
+            if b.get("strength") is not None:
+                bits.append(f"Str {b['strength']:+g}%")
         if b.get("expires_at") is not None:
             bits.append(f"{max(0, b['expires_at'] - now):.0f}s")
         return "  ".join(bits)
@@ -1120,62 +1194,57 @@ class App:
             self._big_shown = False
 
     def _tick_fx_once(self, now=None):
-        """RUN! (flashing red) and ATTACK NOW (blue), driven by the clock so the countdowns keep
-        moving between updates. With no alert, the strip lists the enemy's buffs and debuffs with
-        their timers. RUN! takes priority over ATTACK NOW."""
+        """The enemy's tracked buffs with seconds left, plus the banners: a green ATTACK! (the boss is
+        exposed) or a flashing red RUN!, covering the whole HUD. RUN! wins when both are active."""
         now = time.time() if now is None else now
         fight = (self.snap or {}).get("fight")
         enabled = bool(self.fx_var.get())
         self._set_fx_area(enabled)
         fx = fight.get("fx") if (fight and enabled) else None
         run = fx.get("run") if fx else None
-        armor = fx.get("armor") if fx else None
-        run_on = bool(run and run["expires_at"] > now)
-        armor_on = bool(armor and (armor["expires_at"] is None or armor["expires_at"] > now))
-        if run_on or armor_on:
-            self._set_fx_mode("banner")
-            if run_on:
-                bg = FLASH_RED if int(now * 3) % 2 == 0 else DARK_RED     # about 1.5 flashes a second
-                big, small = "RUN!", f"{run['name']}   {max(0, run['expires_at'] - now):.0f}s"
-                if run["event"] != self._last_run_event:
-                    self._last_run_event = run["event"]
-                    self._beep()
-            else:
-                left = "" if armor["expires_at"] is None else f"   {max(0, armor['expires_at'] - now):.0f}s"
-                bg, big = ARMOR_BLUE, "ATTACK NOW"
-                small = f"Armor {armor['pct']:+g}%   {' + '.join(armor['names'])}{left}"
-            for w in (self.fx_slot, self.fx_big, self.fx_small):
-                w.config(bg=bg)
-            self.fx_big.config(text=big, fg="#ffffff")
-            self.fx_small.config(text=small, fg="#ffffff")
-        else:
-            self._set_fx_mode("list")
-            for w in (self.fx_slot, self.fx_big, self.fx_small):
-                w.config(bg=BG)
-            texts, colours, status = ["", ""], [FG, FG], ""
-            if fight and enabled and fx is None:
-                texts[0], colours[0] = "Enemy alerts unavailable", DIM
-                status = "see Setup > Open data folder"
-            elif fight and enabled:
-                buffs = sorted((b for b in fx.get("buffs", [])
-                                if b["expires_at"] is None or b["expires_at"] > now),
-                               key=lambda b: (b["expires_at"] is None, b["expires_at"] or 0))
-                if not buffs:
-                    texts[0], colours[0] = "No enemy buffs", DIM
-                for i, b in enumerate(buffs[:2]):
-                    texts[i] = self._buff_line(b, now)
-                    colours[i] = GOLD if (b.get("armor") or 0) < 0 else FG
-                if len(buffs) > 2:
-                    texts[1] += f"   +{len(buffs) - 2} more"
-                st = fx.get("status") or {}
-                status = (f"buffs: {self._tbl(st.get('buffs'), st.get('buff_rows', 0))}   "
-                          f"actions: {self._tbl(st.get('actions'), st.get('action_rows', 0))}")
-            for w, t, c in zip(self.fx_lines, texts, colours):
-                w.config(text=t, fg=c)
-            self.fx_status.config(text=status)
-        self._alpha_boost(run_on or armor_on)
+        att = fx.get("armor") if fx else None
+        run_on = bool(run and (run["expires_at"] is None or run["expires_at"] > now))
+        att_on = bool(att and (att["expires_at"] is None or att["expires_at"] > now))
+        shown = self.mode == "overlay"
+        flash = FLASH_RED if int(now * 3) % 2 == 0 else DARK_RED          # about 1.5 flashes a second
         if run_on:
-            self._big_alert("RUN!", run["name"], bg)
+            if run["event"] != self._last_run_event:
+                self._last_run_event = run["event"]
+                self._beep()
+            left = "" if run["expires_at"] is None else f"   {max(0, run['expires_at'] - now):.0f}s"
+            self._set_cover("run", flash, "RUN!", f"{run['name']}{left}") if shown else self._set_cover(None)
+        elif att_on:
+            left = "" if att["expires_at"] is None else f"   {max(0, att['expires_at'] - now):.0f}s"
+            what = att.get("text") or (f"Armor {att['pct']:+g}%" if att.get("pct") is not None else "")
+            small = f"{what}\n{' + '.join(att['names'])}{left}".strip()
+            self._set_cover("attack", ATTACK_GREEN, "ATTACK!", small) if shown else self._set_cover(None)
+        else:
+            self._set_cover(None)
+
+        texts, colours, status = ["", ""], [FG, FG], ""
+        if fight and enabled and fx is None:
+            texts[0], colours[0] = "Enemy alerts unavailable", DIM
+            status = "see Setup > Open data folder"
+        elif fight and enabled:
+            buffs = sorted((b for b in fx.get("buffs", [])
+                            if b["expires_at"] is None or b["expires_at"] > now),
+                           key=lambda b: (b["expires_at"] is None, b["expires_at"] or 0))
+            if not buffs:
+                texts[0], colours[0] = "No tracked buffs active", DIM
+            for i, b in enumerate(buffs[:2]):
+                texts[i] = self._buff_line(b, now)
+                colours[i] = GREEN if b.get("alert") == "attack" else RED if b.get("alert") == "run" else FG
+            if len(buffs) > 2:
+                texts[1] += f"   +{len(buffs) - 2} more"
+            st = fx.get("status") or {}
+            status = (f"buffs: {self._tbl(st.get('buffs'), st.get('buff_rows', 0))}   "
+                      f"actions: {self._tbl(st.get('actions'), st.get('action_rows', 0))}")
+        for w, t, c in zip(self.fx_lines, texts, colours):
+            w.config(text=t, fg=c)
+        self.fx_status.config(text=status)
+        self._alpha_boost((run_on or att_on) and shown)
+        if run_on:
+            self._big_alert("RUN!", run["name"], flash)
         else:
             self._hide_big()
 
